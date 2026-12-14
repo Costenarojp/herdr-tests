@@ -13,9 +13,12 @@ import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import * as fs from "fs/promises";
 import {
   appHome, theme, settings, spaces, panes, agents, hc, run, notify, readTextFile, checking, nextCommand, props, window,
+  watchFolder, setShared,
 } from "herdr";
 import { parseJUnit, summarize, mergeResults, testLocation, isProblem } from "./junit.js";
-import { detectRunner, buildCommand, plainCommand, displayCommand, splitCommand, commandRunner, REPORT, RUNNERS } from "./runners.js";
+import { detectRunner, buildCommand, plainCommand, displayCommand, splitCommand, commandRunner, canRun, REPORT, RUNNERS } from "./runners.js";
+import { watchedChanges } from "./watch.js";
+import { recordRun, flakyTests, isFlaky, testId } from "./history.js";
 
 const POLL_MS = 1000;
 const TAIL_LINES = 8;
@@ -26,6 +29,9 @@ const MAX_SENT_FAILURES = 10;
 const DEFAULT_EDITOR = "code -g {file}:{line}";
 const EXCERPT_BEFORE = 4;
 const EXCERPT_AFTER = 3;
+const WATCH_DEBOUNCE_MS = 1500;
+// Tabs this mod may rename to show the last result: only ones still named as it named them.
+const TAB_NAME = /^Tests( [✓✗▶].*)?$/;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const GLYPH = { passed: "✓", failed: "✗", error: "!", skipped: "⊘" };
 
@@ -120,6 +126,8 @@ export default class TestsView extends View {
     this.expanded = new Map(); // key → Set of open groups
     this.picking = false;      // the agent list is open
     this.excerpt = null;       // {file, line, lines: [{n, text}]} around the shown failure
+    this.handle = cx.focus_handle();
+    this.lastStatus = "";      // the tests.status shared value last published
     this.settingsOpen = false;
     this.size = { width: 900, height: 600 };
     this.search = InputState.new({ placeholder: "Filter tests" });
@@ -136,8 +144,11 @@ export default class TestsView extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "run") this.start(cx, {});
+        if (command === "focus") this.handle.focus();
+        else if (command === "run") this.start(cx, {});
         else if (command === "rerun-failed") this.rerunProblems(cx);
+        else if (command === "toggle-watch") this.toggleWatch(cx);
+        else if (command === "history") this.tab = this.tab === "history" ? "details" : "history";
         else if (command === "next-failure") this.stepProblem(cx, 1);
         else if (command === "prev-failure") this.stepProblem(cx, -1);
         cx.notify();
@@ -171,6 +182,8 @@ export default class TestsView extends View {
       }
       const running = load(`tests.run.${p.id}`);
       if (running?.name) p.run = { ...running, adopted: true };
+      p.history = load(`tests.history.${p.id}`) ?? { runs: [], marks: {} };
+      p.watching = localStorage.getItem(`tests.watch.${p.id}`) === "1";
       this.projects.set(key, p);
     }
     p.name = t.name;
@@ -201,6 +214,16 @@ export default class TestsView extends View {
   poll(cx) {
     const p = this.current();
     if (p && !p.detected && !p.detecting) cx.spawn(async (cx) => { await this.detect(p); cx.notify(); });
+    for (const q of this.projects.values()) this.sync(q);
+    if (p?.watching && !p.watchLoop && !p.machine) this.watch(cx, p);
+    // Watch mode: a change settled and nothing is running: run again.
+    for (const q of this.projects.values()) {
+      if (q.watchDue && Date.now() >= q.watchDue && !q.run && !q.starting) {
+        q.watchDue = 0;
+        this.start(cx, this.problemScope(q), { project: q, quiet: true, watch: true });
+      }
+    }
+    this.publish();
     for (const q of this.projects.values()) {
       if (!q.run || q.checking) continue;
       q.checking = true;
@@ -231,14 +254,17 @@ export default class TestsView extends View {
     return p.machine ? `/tmp/herdr-tests-${p.id}-${runId}.xml` : `${slash(appHome())}/data/tests/reports/${p.id}-${runId}.xml`;
   }
 
-  start(cx, scope) {
-    const p = this.current();
+  // scope: {} for all, {test}, {tests} or {group}. options.project runs another
+  // project than the shown one; options.quiet hides "already running" (watch mode).
+  start(cx, scope, { project, quiet = false, watch = false } = {}) {
+    const p = project ?? this.current();
     if (!p || p.run || p.starting) return;
     p.starting = true;
     cx.spawn(async (cx) => {
       try {
         await this.detect(p);
         if (!p.runner) throw new Error(p.error ?? "No test runner found: set the command in ⚙");
+        if (!canRun(p.runner, scope)) throw new Error(`${p.runner.name} cannot run only ${this.scopeLabel(scope)}: give .herdr/tests.json a "filter"`);
         const runId = Date.now().toString(36);
         const report = this.reportPath(p, runId);
         if (!p.machine) await fs.mkdir(`${slash(appHome())}/data/tests/reports`, { recursive: true });
@@ -251,24 +277,36 @@ export default class TestsView extends View {
         ]);
         if (r.code !== 0) {
           const why = hcError(r);
-          throw new Error(/unique|taken|exists/i.test(why) ? "The tests are already running for this project" : why || "Could not start the tests");
+          const busy = /unique|taken|exists/i.test(why);
+          if (busy && quiet) return;
+          throw new Error(busy ? "The tests are already running for this project" : why || "Could not start the tests");
         }
-        p.run = { name, address: JSON.parse(r.stdout).address, report, argv, scope: this.scopeLabel(scope), startedAt: Date.now() };
+        const partial = Boolean(scope.test || scope.tests?.length || scope.group);
+        p.run = { name, address: JSON.parse(r.stdout).address, report, argv, scope: this.scopeLabel(scope), partial, watch, startedAt: Date.now() };
         store(`tests.run.${p.id}`, p.run);
         p.tail = [];
         p.error = null;
       } catch (e) {
         p.error = e.message ?? String(e);
+      } finally {
+        p.starting = false;
       }
-      p.starting = false;
       cx.notify();
     });
   }
 
-  scopeLabel({ test, group } = {}) {
+  scopeLabel({ test, tests, group } = {}) {
+    if (tests?.length === 1) [test] = tests;
     if (test) return `${splitGroup(test.group).short} › ${test.name}`;
+    if (tests?.length) return `${tests.length} failed tests`;
     if (group) return splitGroup(group).short;
     return "all tests";
+  }
+
+  // The failed tests when the runner can run just them, else everything.
+  problemScope(p) {
+    const tests = p?.result?.tests.filter(isProblem) ?? [];
+    return tests.length && canRun(p.runner, { tests }) ? { tests } : {};
   }
 
   stop(p) {
@@ -276,10 +314,7 @@ export default class TestsView extends View {
   }
 
   rerunProblems(cx) {
-    const p = this.current();
-    const problems = p?.result?.tests.filter(isProblem) ?? [];
-    if (problems.length === 1) this.start(cx, { test: problems[0] });
-    else this.start(cx, {});
+    this.start(cx, this.problemScope(this.current()));
   }
 
   // Shows a test: its details, and the lines around where it failed.
@@ -301,6 +336,54 @@ export default class TestsView extends View {
     });
   }
 
+  // Keys, when the panel has the keyboard (clicking a test gives it; with
+  // "focusable", pane.go too): ↑/↓ or k/j move through the listed tests,
+  // Enter runs the selected one, r runs all, f runs the failed ones, w toggles
+  // watch mode, h shows the history, s sends to the agent, o opens in the editor,
+  // c copies, / filters, Esc clears the selection.
+  key(e, cx) {
+    if (e.modifiers?.control || e.modifiers?.alt || e.modifiers?.platform) return;
+    const p = this.current();
+    if (!p) return;
+    const test = this.shownTest(p);
+    const done = () => { cx.stop_propagation(); cx.notify(); };
+    switch (e.key) {
+      case "up": case "k": this.stepListed(cx, p, -1); return done();
+      case "down": case "j": this.stepListed(cx, p, 1); return done();
+      case "enter": if (test) this.start(cx, { test }); return done();
+      case "r": this.start(cx, {}); return done();
+      case "f": this.rerunProblems(cx); return done();
+      case "w": this.toggleWatch(cx, p); return done();
+      case "h": this.tab = this.tab === "history" ? "details" : "history"; return done();
+      case "o": if (test) this.openInEditor(this.location(p, test)); return done();
+      case "c": if (test) cx.write_to_clipboard(this.prompt(p, [test])); return done();
+      case "/": this.search.focus(); return done();
+      case "s": {
+        const tests = test && isProblem(test) ? [test] : p.result?.tests.filter(isProblem) ?? [];
+        const agentList = this.agentsFor(p);
+        if (tests.length && agentList.length === 1) this.sendToAgent(p, tests, agentList[0]);
+        else if (tests.length && agentList.length) this.picking = true;
+        return done();
+      }
+      case "escape":
+        if (!this.selected) return;
+        this.selected = null;
+        this.excerpt = null;
+        return done();
+    }
+  }
+
+  // Moves the selection through the tests the list shows (opening their group).
+  stepListed(cx, p, step) {
+    if (!p.result) return;
+    const order = this.visibleGroups(p).flatMap((g) => g.shown);
+    if (!order.length) return;
+    const at = order.findIndex((x) => this.selected?.key === p.key && x.index === this.selected.index);
+    const next = order[at < 0 ? (step > 0 ? 0 : order.length - 1) : Math.min(order.length - 1, Math.max(0, at + step))];
+    this.expanded.get(p.key)?.add(next.test.group);
+    this.select(cx, p, next.index);
+  }
+
   // Selects the next (or previous) failed test, opening its group.
   stepProblem(cx, step) {
     const p = this.current();
@@ -316,6 +399,16 @@ export default class TestsView extends View {
   // The terminal ended: read its output and report, then remove it.
   async finish(p, term) {
     const run = p.run;
+    // Another copy of the view may be finishing the same run: the one that still
+    // finds it in localStorage owns it (copies share one thread, so this check
+    // and the removal below run before any other copy can look).
+    const stored = load(`tests.run.${p.id}`);
+    if (stored?.name !== run.name || stored?.startedAt !== run.startedAt) {
+      p.run = null;
+      this.sync(p);
+      return;
+    }
+    store(`tests.run.${p.id}`, null);
     const on = p.machine ?? null;
     const exit = term?.exit_code ?? null;
     let log = "";
@@ -332,7 +425,6 @@ export default class TestsView extends View {
     p.run = null;
     p.tail = [];
     p.log = log;
-    store(`tests.run.${p.id}`, null);
 
     const stopped = term?.signal || term?.reason === "killed";
     if (!xml) {
@@ -344,17 +436,116 @@ export default class TestsView extends View {
     }
     try {
       const report = parseJUnit(xml);
-      // A run of one test or group updates those tests in the last full result.
-      const merged = run.scope !== "all tests" && p.result ? mergeResults(p.result, report) : report;
+      // A run of some tests or a group updates those tests in the last full result.
+      const partial = run.partial ?? run.scope !== "all tests";
+      const merged = partial && p.result ? mergeResults(p.result, report) : report;
       p.result = merged;
       p.error = null;
       p.saved = { finishedAt: Date.now(), exit, scope: run.scope, command: displayCommand(plainCommand(p.runner ?? { command: run.argv })) };
       store(`tests.result.${p.id}`, { ...p.saved, time: merged.time, tests: merged.tests.map(this.compact), log: lastLines(log, KEPT_LOG_LINES).join("\n") });
+      p.history = recordRun(p.history, report, { at: p.saved.finishedAt, scope: run.scope, exit });
+      // Watch mode ran the failed tests and they pass now: the whole suite once,
+      // to catch what the change broke elsewhere.
+      if (run.watch && partial && p.watching && !report.tests.some(isProblem)) p.watchDue = Date.now();
+      store(`tests.history.${p.id}`, p.history);
+      localStorage.setItem(`tests.stamp.${p.id}`, String(p.saved.finishedAt));
       this.notifyResult(p, report, run.scope);
       if (this.selected?.key === p.key) this.selected = null;
       this.tab = "details";
     } catch (e) {
       p.error = `Could not read the JUnit report: ${e.message}`;
+    }
+  }
+
+  // Picks up what another copy of the view did: a run it started, a result it saved.
+  sync(p) {
+    if (!p.run && !p.starting) {
+      const running = load(`tests.run.${p.id}`);
+      if (running?.name) p.run = { ...running, adopted: true };
+    }
+    const stamp = Number(localStorage.getItem(`tests.stamp.${p.id}`) ?? 0);
+    if (stamp > (p.saved?.finishedAt ?? 0)) {
+      const saved = load(`tests.result.${p.id}`);
+      if (saved?.tests) {
+        p.saved = saved;
+        p.result = summarize(saved.tests, saved.time ?? 0);
+        p.log = saved.log ?? "";
+        p.error = null;
+      }
+      p.history = load(`tests.history.${p.id}`) ?? p.history;
+    }
+  }
+
+  // ---------- watch mode ----------
+
+  toggleWatch(cx, p = this.current()) {
+    if (!p || p.machine) return;
+    p.watching = !p.watching;
+    localStorage.setItem(`tests.watch.${p.id}`, p.watching ? "1" : "0");
+    if (!p.watching) { p.watchHandle?.cancel(); p.watchDue = 0; }
+    cx.notify();
+  }
+
+  // Waits on the project folder while watch mode is on; a change to a source
+  // file (watch.js) schedules a run, and later changes push it back. The run is
+  // the failed tests; once they pass, the whole suite (see finish).
+  watch(cx, p) {
+    p.watchLoop = true;
+    cx.spawn(async (cx) => {
+      try {
+        while (p.watching) {
+          p.watchHandle = watchFolder(p.folder);
+          const paths = await p.watchHandle;
+          if (!p.watching) break;
+          if (watchedChanges(paths, p.folder).length) {
+            p.watchDue = Date.now() + WATCH_DEBOUNCE_MS;
+            cx.notify();
+          }
+        }
+      } catch (e) {
+        p.watching = false;
+        p.error = `Watch mode stopped: ${e.message ?? e}`;
+      } finally {
+        p.watchLoop = false;
+        p.watchHandle = null;
+      }
+      cx.notify();
+    });
+  }
+
+  // ---------- status for the tab bar and other mods ----------
+
+  status(p) {
+    if (p.run || p.starting) return { text: "▶", running: true };
+    const c = p.result?.counts;
+    if (!c) return null;
+    const bad = c.failed + c.error;
+    return { text: bad ? `✗ ${bad}` : "✓", failed: bad, passed: c.passed, total: c.total };
+  }
+
+  // Shares each project's status (shared "tests.status", keyed by folder) and
+  // puts it in the name of the Tests tabs of its space, when they still carry
+  // the name this mod gives them.
+  publish() {
+    const all = {};
+    for (const p of this.projects.values()) {
+      const st = this.status(p);
+      if (st) all[p.folder] = { machine: p.machine, ...st, at: p.saved?.finishedAt ?? null };
+    }
+    const json = JSON.stringify(all);
+    if (json !== this.lastStatus) {
+      this.lastStatus = json;
+      setShared("tests.status", all);
+    }
+    const testTabs = new Set(panes().filter((pane) => pane.mod === "tests").map((pane) => pane.tab));
+    for (const space of spaces()) {
+      const key = `${space.machine ?? ""}|${slash(placeOf(space)).toLowerCase()}`;
+      const st = this.projects.has(key) ? this.status(this.projects.get(key)) : null;
+      for (const tab of space.tabs ?? []) {
+        if (!testTabs.has(tab.id) || !TAB_NAME.test(tab.name)) continue;
+        // A copy that has no status for that project leaves the name alone.
+        if (st && tab.name !== `Tests ${st.text}`) run("tab.rename", { id: tab.id, name: `Tests ${st.text}` });
+      }
     }
   }
 
@@ -469,6 +660,7 @@ export default class TestsView extends View {
     const t = theme();
     const p = this.current();
     let root = v_flex().id("tests-root").size_full().min_h(0).bg(t.surface).text_color(t.foreground).text_size(13)
+      .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .on_size_change((size, cx) => { this.size = size; cx.notify(); });
     if (!p) {
       return root.child(this.header(null)).child(this.message("Open a space with a project folder to run its tests."));
@@ -505,10 +697,15 @@ export default class TestsView extends View {
       if (c.skipped) bar = bar.child(chip(`${GLYPH.skipped} ${c.skipped}`, t.dim));
       bar = bar.child(div().flex_none().text_size(12).text_color(t.dim).child(`${seconds(p.result.time)}${p.saved ? ` · ${ago(p.saved.finishedAt)}` : ""}`));
     }
+    if (!p.machine) {
+      bar = bar.child(this.toggle("watch", p.watchDue ? "Watch · soon" : "Watch", p.watching, (cx) => this.toggleWatch(cx, p)));
+    }
     if (p.run) bar = bar.child(button("stop", "Stop", () => this.stop(p), { danger: true }));
     else {
-      const problems = p.result?.tests.filter(isProblem).length ?? 0;
-      if (problems === 1) bar = bar.child(button("rerun", "Run the failed one", (_e, cx) => this.rerunProblems(cx), { disabled: !p.runner }));
+      const problems = p.result?.tests.filter(isProblem) ?? [];
+      if (problems.length && canRun(p.runner, { tests: problems })) {
+        bar = bar.child(button("rerun", `Run failed (${problems.length})`, (_e, cx) => this.rerunProblems(cx), { disabled: p.starting }));
+      }
       bar = bar.child(button("run", p.starting ? "Starting…" : "Run", (_e, cx) => this.start(cx, {}), { primary: true, disabled: !p.runner || p.starting }));
     }
     bar = bar.child(button("settings", "⚙", (_e, cx) => {
@@ -594,6 +791,7 @@ export default class TestsView extends View {
     const open = this.expanded.get(p.key) ?? new Set(p.result.groups.filter((g) => g.counts.failed + g.counts.error).map((g) => g.name));
     if (!this.expanded.has(p.key)) this.expanded.set(p.key, open);
     const groups = this.visibleGroups(p);
+    const marks = p.history?.marks ?? {};
 
     const toolbar = h_flex().gap(6).px(10).py(8).items_center().flex_none().border_b(1).border_color(t.border)
       .child(div().flex_1().min_w(0).child(Input.new(this.search).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)))
@@ -618,16 +816,17 @@ export default class TestsView extends View {
         .child(div().flex_none().font_semibold().text_size(12.5).child(short))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(space))
         .child(div().flex_none().text_size(11.5).text_color(bad ? t.blocked : t.dim).child(bad ? `${bad}/${g.counts.total}` : String(g.counts.total)))
-        .child(button(`run-group-${gi}`, "▶", (_e, cx) => this.start(cx, { group: g.name }), { disabled: Boolean(p.run) || !p.runner?.group })));
+        .child(button(`run-group-${gi}`, "▶", (_e, cx) => this.start(cx, { group: g.name }), { disabled: Boolean(p.run) || !canRun(p.runner, { group: g.name }) })));
       if (!isOpen) return;
       for (const { test, index } of g.shown) {
         const selected = this.selected?.key === p.key && this.selected.index === index;
         const color = { passed: t.done, failed: t.blocked, error: t.blocked, skipped: t.dim }[test.status];
         rows.push(h_flex().id(`test-${index}`).h(26).pl(30).pr(10).gap(7).items_center().flex_none().cursor_pointer()
           .bg(selected ? t.selected : t.surface).hover((s) => s.bg(selected ? t.selected : t.hover))
-          .on_click((_e, cx) => { this.select(cx, p, index); cx.notify(); })
+          .on_click((_e, cx) => { this.handle.focus(); this.select(cx, p, index); cx.notify(); })
           .child(div().w(12).flex_none().text_color(color).child(GLYPH[test.status]))
           .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(test.status === "skipped" ? t.dim : t.foreground).child(test.name))
+          .when(isFlaky(marks[testId(test)]), (el) => el.child(div().flex_none().px(5).rounded(4).bg(t.raised).text_size(10.5).text_color(t.working).child("flaky")))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(test.time ? seconds(test.time) : "")));
       }
     });
@@ -641,7 +840,7 @@ export default class TestsView extends View {
     const t = theme();
     return h_flex().id(id).flex_none().px(9).h(26).items_center().rounded(6).text_size(12).cursor_pointer()
       .bg(on ? t.selected : t.surface).text_color(on ? t.foreground : t.muted).border_1().border_color(on ? t.input : t.border)
-      .on_click((_e, cx) => { action(); cx.notify(); }).child(text);
+      .on_click((_e, cx) => { action(cx); cx.notify(); }).child(text);
   }
 
   side(p) {
@@ -649,11 +848,40 @@ export default class TestsView extends View {
     const tabs = h_flex().gap(4).px(10).py(8).items_center().flex_none().border_b(1).border_color(t.border)
       .child(this.toggle("tab-details", "Details", this.tab === "details", () => { this.tab = "details"; }))
       .child(this.toggle("tab-output", "Output", this.tab === "output", () => { this.tab = "output"; }))
+      .child(this.toggle("tab-history", "History", this.tab === "history", () => { this.tab = "history"; }))
       .child(div().flex_1())
       .when(Boolean(p.saved), (el) => el.child(div().text_size(11.5).text_color(t.dim).truncate()
         .child(`${p.saved.scope ?? "all tests"} · exit ${p.saved.exit ?? "?"}`)));
-    const body = this.tab === "output" ? this.output(p) : this.details(p);
+    const body = this.tab === "output" ? this.output(p) : this.tab === "history" ? this.historyView(p) : this.details(p);
     return v_flex().min_h(0).child(tabs).child(body);
+  }
+
+  // The last runs, newest first, and the tests that flip between passing and failing.
+  historyView(p) {
+    const t = theme();
+    const runs = p.history?.runs ?? [];
+    const flaky = flakyTests(p.history);
+    const index = new Map((p.result?.tests ?? []).map((test, i) => [testId(test), i]));
+    const strip = (marks) => [...marks].map((m) => (m === "P" ? GLYPH.passed : GLYPH.failed)).join("");
+    return v_flex().id("history").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10)
+      .child(div().text_size(13).font_semibold().child(flaky.length ? `Flaky tests (${flaky.length})` : "No flaky tests"))
+      .child(div().text_size(12).text_color(t.dim).whitespace_normal()
+        .child("A test is flaky when, in its last 10 runs here, it went from passing to failing and back."))
+      .children(flaky.map((f, i) => h_flex().id(`flaky-${i}`).gap(8).items_center().cursor_pointer().hover((s) => s.opacity(0.85))
+        .on_click((_e, cx) => { const at = index.get(testId(f)); if (at !== undefined) this.select(cx, p, at); cx.notify(); })
+        .child(div().flex_none().font_family(settings().font_family ?? "JetBrains Mono").text_size(12).text_color(t.working).child(strip(f.marks)))
+        .child(div().flex_none().text_size(12.5).font_semibold().child(splitGroup(f.group).short))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(f.name))))
+      .child(div().pt(8).text_size(13).font_semibold().child(runs.length ? `Last runs (${runs.length})` : "No runs yet"))
+      .children(runs.map((r, i) => {
+        const bad = r.counts.failed + r.counts.error;
+        return h_flex().id(`run-${i}`).gap(10).items_center().text_size(12.5)
+          .child(div().w(14).flex_none().text_color(bad ? t.blocked : t.done).child(bad ? GLYPH.failed : GLYPH.passed))
+          .child(div().w(86).flex_none().text_color(t.dim).child(ago(r.at)))
+          .child(div().flex_1().min_w(0).truncate().child(r.scope ?? "all tests"))
+          .child(div().flex_none().text_color(bad ? t.blocked : t.dim).child(bad ? `${bad} of ${r.counts.total} failed` : `${r.counts.total} passed`))
+          .child(div().w(64).flex_none().text_right().text_color(t.dim).child(seconds(r.time ?? 0)));
+      }));
   }
 
   output(p) {
@@ -678,7 +906,7 @@ export default class TestsView extends View {
 
     const actions = h_flex().gap(8).flex_wrap()
       .when(problem, (el) => el.child(this.sendButton(p, [test], agentList)))
-      .child(button("run-test", "Run this test", (_e, cx) => this.start(cx, { test }), { disabled: Boolean(p.run) || !p.runner?.test }))
+      .child(button("run-test", "Run this test", (_e, cx) => this.start(cx, { test }), { disabled: Boolean(p.run) || !canRun(p.runner, { test }) }))
       .when(Boolean(loc), (el) => el.child(button("open-file", "Open in editor", () => this.openInEditor(loc))))
       .when(Boolean(text), (el) => el.child(button("copy", "Copy", (_e, cx) => cx.write_to_clipboard(this.prompt(p, [test])))));
 

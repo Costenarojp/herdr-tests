@@ -1,12 +1,13 @@
 // Which command runs a project's tests and writes a JUnit report, and how to
-// narrow it to one test or one group. Pure: the caller passes `read(path)`,
+// narrow it to one test, several tests or one group. Pure: the caller passes `read(path)`,
 // which resolves with a project file's text or null, so `npm test` runs it too.
 //
 // A project can name its own command in `.herdr/tests.json`:
 //   { "command": ["php", "artisan", "test", "--log-junit", "{report}"],
 //     "filter": ["--filter", "{name_regex}"] }
 // {report} is where the runner must write the JUnit XML. In filter: {name},
-// {name_regex}, {group}, {group_regex}, {method}, {class} and {file}.
+// {name_regex}, {group}, {group_regex}, {method}, {class} and {file}. A filter
+// with {name_regex} also runs several tests at once (an alternation).
 
 export const REPORT = "{report}";
 
@@ -17,10 +18,20 @@ export const regex = (s) => String(s).replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&");
 const method = (name) => name.replace(/ with data set .*$/s, "");
 const shortClass = (group) => group.split(/[\\.]/).pop();
 
+// One regex that matches any of the given ones.
+const anyOf = (patterns) => (patterns.length === 1 ? patterns[0] : `(?:${patterns.join("|")})`);
+const unique = (items) => [...new Set(items)];
+
+const phpName = (t) => `${regex(shortClass(t.group))}::${regex(method(t.name))}`;
 const PHP_FILTER = {
-  test: (t) => ["--filter", `${regex(shortClass(t.group))}::${regex(method(t.name))}`],
+  test: (t) => ["--filter", phpName(t)],
+  tests: (list) => ["--filter", anyOf(unique(list.map(phpName)))],
   group: (g) => ["--filter", regex(shortClass(g))],
 };
+
+// Jest has no flag for jest-junit's output file, only an environment variable,
+// and hc run passes no environment: a tiny node script sets it and runs Jest.
+const JEST = "process.env.JEST_JUNIT_OUTPUT_FILE = process.argv[1]; require('jest').run(process.argv.slice(2));";
 
 export const RUNNERS = {
   laravel: {
@@ -46,6 +57,15 @@ export const RUNNERS = {
     plain: ["npx", "vitest", "run"],
     command: ["npx", "vitest", "run", "--reporter=default", "--reporter=junit", `--outputFile.junit=${REPORT}`],
     test: (t) => ["-t", `^${regex(t.name.split(" > ").join(" "))}$`],
+    tests: (list) => ["-t", `^${anyOf(unique(list.map((t) => regex(t.name.split(" > ").join(" ")))))}$`],
+    group: (g) => [g],
+  },
+  jest: {
+    name: "Jest (jest-junit)",
+    plain: ["npx", "jest"],
+    command: ["node", "-e", JEST, REPORT, "--reporters=default", "--reporters=jest-junit"],
+    test: (t) => ["-t", `^${regex(t.name)}$`],
+    tests: (list) => ["-t", `^${anyOf(unique(list.map((t) => regex(t.name))))}$`],
     group: (g) => [g],
   },
   node: {
@@ -53,6 +73,8 @@ export const RUNNERS = {
     plain: ["node", "--test"],
     command: ["node", "--test", "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", `--test-reporter-destination=${REPORT}`],
     test: (t) => ["--test-name-pattern", `^${regex(t.name)}$`],
+    // node takes the flag several times and runs a test matching any of them.
+    tests: (list) => unique(list.map((t) => t.name)).flatMap((n) => ["--test-name-pattern", `^${regex(n)}$`]),
     group: (g) => ["--test-name-pattern", `^${regex(g)}`],
   },
   pytest: {
@@ -60,7 +82,15 @@ export const RUNNERS = {
     plain: ["python", "-m", "pytest"],
     command: ["python", "-m", "pytest", `--junitxml=${REPORT}`],
     test: (t) => ["-k", t.name.replace(/\[.*\]$/s, "")],
+    tests: (list) => ["-k", unique(list.map((t) => t.name.replace(/\[.*\]$/s, ""))).join(" or ")],
     group: (g) => ["-k", g.split(".").pop()],
+  },
+  go: {
+    name: "Go (gotestsum)",
+    plain: ["go", "test", "./..."],
+    command: ["gotestsum", "--junitfile", REPORT, "--format", "testname", "--", "./..."],
+    test: (t) => ["-run", `^${regex(t.name)}$`],
+    tests: (list) => ["-run", `^${anyOf(unique(list.map((t) => regex(t.name))))}$`],
   },
 };
 
@@ -108,6 +138,9 @@ function custom(config) {
       name: t.name, name_regex: regex(t.name), group: t.group, group_regex: regex(t.group),
       method: method(t.name), class: shortClass(t.group), file: t.file ?? "",
     })),
+    tests: config.filter?.some((a) => a.includes("{name_regex}")) ? ((list) => fill({
+      name: list[0].name, name_regex: anyOf(unique(list.map((t) => regex(t.name)))), group: "", group_regex: "", method: "", class: "", file: "",
+    })) : undefined,
     group: config.filter && ((g) => fill({ name: g, name_regex: regex(g), group: g, group_regex: regex(g), method: "", class: shortClass(g), file: "" })),
   };
 }
@@ -127,6 +160,7 @@ export async function detectRunner(read) {
   if (pkg) {
     const deps = { ...pkg.dependencies, ...pkg.devDependencies };
     if (deps.vitest) return runner("vitest", "package.json");
+    if (deps.jest && deps["jest-junit"]) return runner("jest", "package.json");
     if (/\bnode\b[^&|;]*\s--test\b/.test(pkg.scripts?.test ?? "")) return runner("node", "package.json");
   }
 
@@ -137,24 +171,37 @@ export async function detectRunner(read) {
     || /\[tool\.pytest/.test(pyproject ?? "") || /\[tool:pytest\]/.test(setupCfg ?? "") || /\[pytest\]/.test(tox ?? "")) {
     return runner("pytest", "pytest config");
   }
+  if (await read("go.mod") !== null) return runner("go", "go.mod");
   return null;
 }
 
+// The filter for a scope: one test, several tests or one group (none: all).
+function filterFor(r, { test, tests, group } = {}) {
+  if (test && r.test) return r.test(test);
+  if (tests?.length === 1 && r.test) return r.test(tests[0]);
+  if (tests?.length && r.tests) return r.tests(tests);
+  if (group && r.group) return r.group(group);
+  return [];
+}
+
+// Whether the runner can narrow a run to that scope.
+export function canRun(r, { test, tests, group } = {}) {
+  if (!r) return false;
+  if (test) return Boolean(r.test);
+  if (tests?.length) return Boolean(tests.length === 1 ? r.test : r.tests);
+  if (group) return Boolean(r.group);
+  return true;
+}
+
 // The argv to run: the runner's command with the report path in, plus the
-// filter for one test or one group when given.
-export function buildCommand(r, report, { test, group } = {}) {
-  const argv = r.command.map((a) => a.split(REPORT).join(report));
-  if (test && r.test) return [...argv, ...r.test(test)];
-  if (group && r.group) return [...argv, ...r.group(group)];
-  return argv;
+// filter for the scope.
+export function buildCommand(r, report, scope = {}) {
+  return [...r.command.map((a) => a.split(REPORT).join(report)), ...filterFor(r, scope)];
 }
 
 // The command a person or an agent runs for the same scope, without the report.
-export function plainCommand(r, { test, group } = {}) {
-  const argv = r.plain ?? withoutReport(r.command);
-  if (test && r.test) return [...argv, ...r.test(test)];
-  if (group && r.group) return [...argv, ...r.group(group)];
-  return argv;
+export function plainCommand(r, scope = {}) {
+  return [...(r.plain ?? withoutReport(r.command)), ...filterFor(r, scope)];
 }
 
 // For showing a command to a person or an agent: quoted only where needed.
