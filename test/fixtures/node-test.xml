@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="subtotal" time="0.001643" disabled="0" errors="0" tests="2" failures="0" skipped="0" hostname="devbox">
+		<testcase name="adds price times quantity" time="0.001075" classname="test" file="/home/dev/shop/test/cart.test.js"/>
+		<testcase name="is zero for an empty cart" time="0.000084" classname="test" file="/home/dev/shop/test/cart.test.js"/>
+	</testsuite>
+	<testsuite name="discount" time="0.000946" disabled="0" errors="0" tests="3" failures="1" skipped="0" hostname="devbox">
+		<testcase name="takes 10% off with TEN" time="0.000124" classname="test" file="/home/dev/shop/test/cart.test.js"/>
+		<testcase name="takes half off with HALF" time="0.000565" classname="test" file="/home/dev/shop/test/cart.test.js" failure="Expected values to be strictly equal:&#10;&#10;40 !== 100&#10;">
+			<failure type="testCodeFailure" message="Expected values to be strictly equal:&#10;&#10;40 !== 100">
+Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:
+
+40 !== 100
+
+    at async Promise.all (index 0) {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  40 !== 100
+  
+      at TestContext.&lt;anonymous> (file:///home/dev/shop/test/cart.test.js:19:12)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Promise.all (index 0)
+      at async Suite.run (node:internal/test_runner/test:1619:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 40,
+    expected: 100,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+			</failure>
+		</testcase>
+		<testcase name="ignores unknown codes" time="0.000068" classname="test" file="/home/dev/shop/test/cart.test.js"/>
+	</testsuite>
+	<testsuite name="shipping" time="0.000482" disabled="0" errors="0" tests="3" failures="1" skipped="0" hostname="devbox">
+		<testcase name="charges below 100" time="0.000155" classname="test" file="/home/dev/shop/test/cart.test.js"/>
+		<testcase name="is free from 100" time="0.000141" classname="test" file="/home/dev/shop/test/cart.test.js" failure="Expected values to be strictly equal:&#10;&#10;9.9 !== 0&#10;">
+			<failure type="testCodeFailure" message="Expected values to be strictly equal:&#10;&#10;9.9 !== 0">
+Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:
+
+9.9 !== 0
+
+    at async Promise.all (index 0) {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  9.9 !== 0
+  
+      at TestContext.&lt;anonymous> (file:///home/dev/shop/test/cart.test.js:31:12)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Promise.all (index 0)
+      at async Suite.run (node:internal/test_runner/test:1619:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 9.9,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+			</failure>
+		</testcase>
+		<testcase name="is free above 100" time="0.000064" classname="test" file="/home/dev/shop/test/cart.test.js"/>
+	</testsuite>
+	<testsuite name="formatPrice" time="0.000483" disabled="0" errors="0" tests="2" failures="0" skipped="1" hostname="devbox">
+		<testcase name="shows two decimals" time="0.000118" classname="test" file="/home/dev/shop/test/cart.test.js"/>
+		<testcase name="uses the locale's currency" time="0.000121" classname="test" file="/home/dev/shop/test/cart.test.js">
+			<skipped type="skipped" message="true"/>
+		</testcase>
+	</testsuite>
+	<!-- tests 10 -->
+	<!-- suites 4 -->
+	<!-- pass 7 -->
+	<!-- fail 2 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 1 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 80.0518 -->
+</testsuites>

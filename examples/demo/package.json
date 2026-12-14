@@ -1,0 +1,9 @@
+{
+  "name": "herdr-tests-demo",
+  "private": true,
+  "type": "module",
+  "description": "A small project with a few failing tests, to try the Tests mod and take its screenshot",
+  "scripts": {
+    "test": "node --test"
+  }
+}

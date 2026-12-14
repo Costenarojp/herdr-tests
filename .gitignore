@@ -1,0 +1,8 @@
+node_modules/
+.env
+# personal notes, not part of the mod
+TODO.md
+# written by Herdr on every start
+mods/tests/gpui-kit.d.ts
+mods/tests/herdr.d.ts
+mods/tests/jsconfig.json

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="0" failures="1" skipped="1" tests="3" time="0.051" timestamp="2026-01-01T10:00:00.000000" hostname="devbox"><testcase classname="tests.test_cart" name="test_subtotal" time="0.001" /><testcase classname="tests.test_cart" name="test_half_discount" time="0.002"><failure message="assert 40.0 == 100">def test_half_discount():
+&gt;       assert discount(200, "HALF") == 100
+E       assert 40.0 == 100
+
+tests/test_cart.py:9: AssertionError</failure></testcase><testcase classname="tests.test_cart" name="test_currency" time="0.000"><skipped type="pytest.skip" message="needs the locale">tests/test_cart.py:12: needs the locale</skipped></testcase></testsuite></testsuites>

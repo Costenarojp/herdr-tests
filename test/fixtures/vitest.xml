@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="3" failures="1" errors="0" time="0.42">
+    <testsuite name="src/cart.test.ts" timestamp="2026-01-01T10:00:00.000Z" hostname="devbox" tests="3" failures="1" errors="0" skipped="0" time="0.012">
+        <testcase classname="src/cart.test.ts" name="cart &gt; adds items" time="0.002">
+        </testcase>
+        <testcase classname="src/cart.test.ts" name="cart &gt; applies the HALF code" time="0.006">
+            <failure message="expected 40 to be 100 // Object.is equality" type="AssertionError">
+AssertionError: expected 40 to be 100 // Object.is equality
+
+- Expected
++ Received
+
+- 100
++ 40
+
+ ❯ src/cart.test.ts:12:30
+            </failure>
+        </testcase>
+        <testcase classname="src/cart.test.ts" name="cart &gt; is empty at first" time="0.001">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/broken.test.ts" timestamp="2026-01-01T10:00:00.000Z" hostname="devbox" tests="0" failures="0" errors="1" skipped="0" time="0">
+        <error message="Failed to load url ./missing (resolved id: ./missing) in /home/dev/shop/src/broken.test.ts. Does the file exist?" type="Error">
+Error: Failed to load url ./missing
+ ❯ src/broken.test.ts:1:1
+        </error>
+    </testsuite>
+</testsuites>

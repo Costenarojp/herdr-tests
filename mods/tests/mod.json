@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Tests",
+  "overlay": { "kind": "dialog", "width": 0.9, "height": 0.85 },
+  "palette": [
+    { "title": "Tests: open in a tab", "command": "tab.new", "args": { "mod": "tests", "name": "Tests" }, "group": "Tests", "words": "tests test junit phpunit pest vitest pytest run suite" },
+    { "title": "Tests: peek", "command": "mod.open", "args": { "name": "tests" }, "group": "Tests", "words": "tests test junit results failures" },
+    { "title": "Tests: run the shown space's tests", "command": "tests.run", "group": "Tests", "words": "tests test run suite" },
+    { "title": "Tests: run the failed one again", "command": "tests.rerun-failed", "group": "Tests", "words": "tests rerun failed again" },
+    { "title": "Tests: next failure", "command": "tests.next-failure", "group": "Tests", "words": "tests failure next error" },
+    { "title": "Tests: previous failure", "command": "tests.prev-failure", "group": "Tests", "words": "tests failure previous error" }
+  ]
+}

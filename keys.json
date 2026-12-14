@@ -1,0 +1,7 @@
+{
+  "global": {
+    "ctrl-alt-y": { "command": "tab.new", "args": { "mod": "tests", "name": "Tests" } },
+    "ctrl-alt-shift-y": "mod.open:tests",
+    "ctrl-alt-r": "tests.run"
+  }
+}
