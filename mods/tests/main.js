@@ -97,6 +97,16 @@ function placeOf(space) {
   return panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || space.folder || "";
 }
 
+// Runs a program through herdr-core. On Windows `hc exec` doesn't try .cmd shims (code and
+// other npm-installed tools): when the program isn't found, it tries <name>.cmd.
+async function hcExec(argv) {
+  const r = await hc(["exec", ...argv]);
+  if (r.code !== 0 && window()?.platform === "windows" && /program not found/.test(r.stdout + r.stderr) && !/\.(cmd|exe|bat)$/i.test(argv[0])) {
+    return hc(["exec", `${argv[0]}.cmd`, ...argv.slice(1)]);
+  }
+  return r;
+}
+
 // ---------- controls ----------
 
 function button(id, text, action, { primary = false, danger = false, disabled = false } = {}) {
@@ -620,12 +630,13 @@ export default class TestsView extends View {
     if (!loc) return;
     const template = localStorage.getItem("tests.editor") || DEFAULT_EDITOR;
     const argv = splitCommand(template).map((a) => a.replace("{file}", loc.file).replace("{line}", String(loc.line || 1)));
-    hc(["exec", ...argv]).then((r) => {
+    hcExec(argv).then((r) => {
       if (r.code === 0) return;
       // No editor command: open the file with the system's default app.
-      const platform = globalThis.process?.platform;
-      if (platform === "win32") hc(["exec", "rundll32", "url.dll,FileProtocolHandler", loc.file.replace(/\//g, "\\")]);
-      else hc(["exec", platform === "darwin" ? "open" : "xdg-open", loc.file]);
+      // (process.platform is not "win32" inside Herdr: ask the window.)
+      const platform = window()?.platform;
+      if (platform === "windows") hc(["exec", "rundll32", "url.dll,FileProtocolHandler", loc.file.replace(/\//g, "\\")]);
+      else hc(["exec", platform === "macos" ? "open" : "xdg-open", loc.file]);
     });
   }
 
